@@ -3,6 +3,7 @@ Description=jslsd — Jellyfin Seerr Loading Screen daemon
 Documentation=https://github.com/Petr1t/jellyfin_seerr_loading_screen
 After=network-online.target
 Wants=network-online.target
+OnFailure=notify-failure@%n
 
 [Service]
 Type=exec
