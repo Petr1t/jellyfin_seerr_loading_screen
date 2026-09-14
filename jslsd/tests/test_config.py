@@ -16,7 +16,7 @@ def test_load_minimal_yaml(tmp_path: Path) -> None:
         """
 sonarr:
   url: http://sonarr.local:8989
-  api_key: test-key-1234567890
+  api_key: test-key-1234567890  # gitleaks:allow
 """.strip()
     )
     cfg = Config.load(cfg_path)
