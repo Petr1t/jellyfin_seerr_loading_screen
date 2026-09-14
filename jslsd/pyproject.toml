@@ -6,7 +6,6 @@ build-backend = "hatchling.build"
 name = "jslsd"
 version = "0.1.0"
 description = "Side-car daemon: Sonarr/Radarr queue → JSON + poster overlays for Jellyfin"
-readme = "../README.md"
 requires-python = ">=3.11"
 license = { text = "GPL-2.0-or-later" }
 authors = [{ name = "Petrit Isufi", email = "isufi.petrit@protonmail.com" }]
