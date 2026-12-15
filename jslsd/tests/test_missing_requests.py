@@ -167,3 +167,18 @@ async def test_disabled_by_config(config: Config) -> None:
     mock_seerr([request_payload(12)])
     config.show_missing_requests = False
     assert await build(Poller(config)) == []
+
+
+@respx.mock
+async def test_failed_title_lookup_is_retried(config: Config) -> None:
+    respx.get(f"{SEERR_URL}/api/v1/request").mock(
+        return_value=httpx.Response(
+            200, json={"results": [request_payload(8, kind="tv", tmdb_id=1918, seasons=[1])]}
+        )
+    )
+    respx.get(f"{SEERR_URL}/api/v1/tv/1918").mock(
+        side_effect=[httpx.Response(500), httpx.Response(200, json={"name": "The Twilight Zone"})]
+    )
+    poller = Poller(config)
+    assert (await build(poller))[0][0].title == "tmdb 1918 — Staffel 1"
+    assert (await build(poller))[0][0].title == "The Twilight Zone — Staffel 1"

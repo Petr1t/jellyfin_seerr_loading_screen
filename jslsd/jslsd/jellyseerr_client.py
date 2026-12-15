@@ -93,6 +93,7 @@ class JellyseerrClient:
                 )
         except (httpx.HTTPError, ValueError) as e:
             log.warning("Jellyseerr details lookup failed for tmdb=%s: %s", tmdb_id, e)
+            return details  # not cached: retry on the next poll
 
         self._details_cache[key] = details
         return details
