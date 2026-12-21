@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Seerr requests without a queue entry now surface as synthetic items: `searching` while inside the grace window (`searching_grace_days`, default 3), `not_found` afterwards (dropped after `not_found_retention_days`, default 30). Detection logic mirrors approved-but-unavailable filtering (series with `PARTIALLY_AVAILABLE` excluded); queue items win via tmdb/tvdb dedupe. Kill switch `show_missing_requests`.
 - Posters for `not_found`: grayscale + darkened, "Leider nicht gefunden" with request age and requester; `searching` shows "Suche läuft…" instead of a progress bar.
 
+#### Changed
+- Sonarr queue fetch asks for `includeSeries`, replacing one `GET /series/{id}` per queue record and poll.
+
+#### Fixed
+- Poster cache grew without bound; posters older than 7 days are now pruned once a day.
+
 ### Plugin
 
 #### Added

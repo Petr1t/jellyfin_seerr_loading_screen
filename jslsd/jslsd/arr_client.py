@@ -83,6 +83,7 @@ class ArrClient:
                     "pageSize": 200,
                     "includeUnknownMovieItems": "false",
                     "includeMovie": "true",
+                    "includeSeries": "true",
                     "includeEpisode": "true",
                 },
             )
@@ -127,6 +128,8 @@ class SonarrClient(ArrClient):
     source_name = "sonarr"
 
     async def _fetch_media(self, queue_record: dict[str, Any]) -> dict[str, Any] | None:
+        if queue_record.get("series"):
+            return queue_record["series"]
         series_id = queue_record.get("seriesId")
         if not series_id:
             return None

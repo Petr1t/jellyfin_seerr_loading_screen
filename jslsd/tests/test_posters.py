@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import io
+import os
+import time
 from pathlib import Path
 
 import httpx
@@ -10,7 +12,13 @@ import pytest
 import respx
 from PIL import Image
 
-from jslsd.posters import PosterGenerator, _human_eta, _safe_id, _status_badge
+from jslsd.posters import (
+    MAX_POSTER_AGE_SECONDS,
+    PosterGenerator,
+    _human_eta,
+    _safe_id,
+    _status_badge,
+)
 
 
 @pytest.fixture
@@ -167,3 +175,15 @@ async def test_generate_searching_poster(cache_dir: Path) -> None:
 def test_status_badge_missing_request_values() -> None:
     assert _status_badge("searching")[0] == "SUCHT…"
     assert _status_badge("not_found")[0] == "NICHT GEFUNDEN"
+
+
+def test_prune_removes_only_old_posters(cache_dir: Path) -> None:
+    gen = PosterGenerator(cache_dir=cache_dir)
+    old, fresh = cache_dir / "old.png", cache_dir / "fresh.png"
+    old.touch()
+    fresh.touch()
+    expired = time.time() - MAX_POSTER_AGE_SECONDS - 60
+    os.utime(old, (expired, expired))
+
+    assert gen.prune() == 1
+    assert [p.name for p in cache_dir.iterdir()] == ["fresh.png"]

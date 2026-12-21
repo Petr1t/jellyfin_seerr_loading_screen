@@ -10,12 +10,17 @@ import hashlib
 import io
 import logging
 import os
+import time
 from pathlib import Path
 
 import httpx
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 
 log = logging.getLogger(__name__)
+
+# Every progress step and request age is a new file. Posters still in use are
+# re-rendered on the next poll, so anything older can go.
+MAX_POSTER_AGE_SECONDS = 7 * 86400
 
 
 class PosterGenerator:
@@ -41,6 +46,14 @@ class PosterGenerator:
     async def aclose(self) -> None:
         if self._owns_client:
             await self._client.aclose()
+
+    def prune(self) -> int:
+        """Delete posters older than MAX_POSTER_AGE_SECONDS. Returns the count."""
+        cutoff = time.time() - MAX_POSTER_AGE_SECONDS
+        stale = [p for p in self.cache_dir.glob("*.png*") if p.stat().st_mtime < cutoff]
+        for path in stale:
+            path.unlink(missing_ok=True)
+        return len(stale)
 
     async def get_or_generate(
         self,

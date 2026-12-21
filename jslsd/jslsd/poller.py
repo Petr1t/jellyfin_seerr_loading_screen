@@ -130,6 +130,11 @@ class Poller:
 
     async def poll_once(self) -> None:
         """One polling cycle: fetch queues, normalise, regenerate posters, evict."""
+        # Once a day, before posters are (re)generated: a stale one still in use
+        # comes back in this very cycle.
+        if self.last_poll is None or self.last_poll.date() != datetime.now().astimezone().date():
+            log.info("Pruned %d stale posters", self.posters.prune())
+
         records: list[QueueRecord] = []
         for client in (self._sonarr, self._radarr):
             if client is None:
