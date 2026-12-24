@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -14,6 +14,7 @@ from .config import Config
 from .jellyseerr_client import JellyseerrClient
 from .models import PendingItem
 from .posters import PosterGenerator, poster_cache_key
+from .texts import format_episode_list
 
 log = logging.getLogger(__name__)
 
@@ -87,10 +88,7 @@ class Poller:
         item = self._cache.get(item_id)
         if not item:
             return None
-        cache_key = poster_cache_key(
-            item.id, item.progress_percent, item.status, _age_days(item)
-        )
-        return str((self.config.poster_cache_dir / cache_key).absolute())
+        return str((self.config.poster_cache_dir / poster_cache_key(item)).absolute())
 
     def inject(self, item: PendingItem) -> None:
         """Externally add an item to the cache. Used by --demo mode."""
@@ -208,7 +206,7 @@ class Poller:
 
         Radarr/Sonarr never report "gave up" — they keep searching silently.
         These items close that gap: within the grace period they read as
-        'searching', afterwards as 'not_found'.
+        'searching', afterwards as 'not_found'. Unreleased titles are 'upcoming'.
         """
         if not self._seerr or not self.config.show_missing_requests:
             return []
@@ -239,19 +237,31 @@ class Poller:
             if created is None:
                 continue
             age_days = (now - created).days
-            if age_days > self.config.not_found_retention_days:
-                continue
-            status = "searching" if age_days <= self.config.searching_grace_days else "not_found"
-
             media_type = "movie" if req.get("type") == "movie" else "tv"
             details = await self._seerr.media_details(tmdb_id, media_type) if tmdb_id else {}
             title = details.get("title") or f"tmdb {tmdb_id}"
             seasons = sorted(
                 s["seasonNumber"] for s in req.get("seasons", []) if "seasonNumber" in s
             )
+            # Something that isn't out yet can't be "not found", however old the request.
+            unreleased, available_from = _release_state(
+                media_type, details.get("raw") or {}, seasons, now.date()
+            )
+            if unreleased:
+                status = "upcoming"
+            elif age_days > self.config.not_found_retention_days:
+                continue
+            elif age_days <= self.config.searching_grace_days:
+                status = "searching"
+            else:
+                status = "not_found"
             if seasons:
                 tag = ", ".join(str(s) for s in seasons)
                 title = f"{title} — Staffel {tag}"
+
+            # Seerr can lag behind or miss an import; the Arrs know what is on disk.
+            if status != "upcoming" and await self._on_disk(media_type, tmdb_id, tvdb_id, seasons):
+                continue
 
             user = req.get("requestedBy") or {}
             item_id = f"seerr-req-{req['id']}"
@@ -272,12 +282,20 @@ class Poller:
                         user.get("displayName") or user.get("username") or user.get("email")
                     ),
                     requested_at=created,
+                    available_from=available_from,
                     poster_url=f"/api/poster/{item_id}.png",
                 ),
                 details.get("art_url"),
             ))
 
         return out
+
+    async def _on_disk(
+        self, media_type: str, tmdb_id: int | None, tvdb_id: int | None, seasons: list[int]
+    ) -> bool:
+        if media_type == "movie":
+            return bool(self._radarr and tmdb_id and await self._radarr.has_movie(tmdb_id))
+        return bool(self._sonarr and tvdb_id and await self._sonarr.has_seasons(tvdb_id, seasons))
 
     async def _normalise_movie(self, record: QueueRecord) -> PendingItem | None:
         media = record.media or {}
@@ -380,49 +398,8 @@ class Poller:
         )
 
     async def _regenerate_poster(self, item: PendingItem, art_url: str | None) -> None:
-        if item.source == "seerr":
-            age = _age_days(item) or 0
-            who = item.requested_by or "unbekannt"
-            plural = "Tag" if age == 1 else "Tagen"
-            try:
-                await self.posters.get_or_generate(
-                    item_id=item.id,
-                    progress_percent=0.0,
-                    eta_seconds=None,
-                    status=item.status,
-                    art_url=art_url,
-                    title=item.title,
-                    subtitle=f"Angefragt vor {age} {plural}  ·  von {who}",
-                    age_days=age,
-                )
-            except Exception:  # noqa: BLE001
-                log.exception("Poster generation failed for %s", item.id)
-            return
-
-        # Build a one-line subtitle. Show explicit episode list when small,
-        # collapse to a count when long, so the poster stays readable.
-        size_gb = item.size_total_bytes / 1024**3
-        ep_list = _format_episode_list(item.episodes)
-        if ep_list:
-            subtitle = f"{ep_list}  ·  {size_gb:.1f} GB"
-        elif size_gb >= 0.1:
-            subtitle = f"{size_gb:.1f} GB"
-        else:
-            subtitle = None
-        # Use just the series title (not the long aggregated title) as the headline.
-        display_title = item.series_title or item.title
-        if item.type == "tv" and item.season is not None:
-            display_title = f"{display_title} · Staffel {item.season}"
         try:
-            await self.posters.get_or_generate(
-                item_id=item.id,
-                progress_percent=item.progress_percent,
-                eta_seconds=item.eta_seconds,
-                status=item.status,
-                art_url=art_url,
-                title=display_title,
-                subtitle=subtitle,
-            )
+            await self.posters.get_or_generate(item, art_url)
         except Exception:  # noqa: BLE001
             log.exception("Poster generation failed for %s", item.id)
 
@@ -515,24 +492,42 @@ def _parse_created_at(raw: str | None) -> datetime | None:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
-def _age_days(item: PendingItem) -> int | None:
-    """Days since the Jellyseerr request; None for queue-sourced items."""
-    if item.requested_at is None:
+# Without a home release date, assume a film is still in cinemas for this long.
+_CINEMA_WINDOW = timedelta(days=120)
+_RELEASE_DIGITAL = 4  # TMDB release types: 1-3 cinema, 4 digital, 5 physical, 6 TV
+
+
+def _release_state(
+    media_type: str, raw: dict[str, Any], seasons: list[int], today: date
+) -> tuple[bool, date | None]:
+    """(not released yet, known release date)."""
+    if media_type == "tv":
+        aired = [
+            _parse_day(s.get("airDate"))
+            for s in raw.get("seasons", [])
+            if s.get("seasonNumber") in seasons and s.get("seasonNumber") != 0
+        ]
+        dates = [d for d in aired if d] or [_parse_day(raw.get("firstAirDate"))]
+        start = min((d for d in dates if d), default=None)
+        return (True, start) if start and start > today else (False, None)
+
+    home = [
+        day
+        for country in (raw.get("releases") or {}).get("results", [])
+        for rel in country.get("release_dates", [])
+        if (rel.get("type") or 0) >= _RELEASE_DIGITAL and (day := _parse_day(rel["release_date"]))
+    ]
+    if home:
+        return (True, min(home)) if min(home) > today else (False, None)
+    cinema = _parse_day(raw.get("releaseDate"))
+    return bool(cinema and cinema + _CINEMA_WINDOW > today), None
+
+
+def _parse_day(raw: str | None) -> date | None:
+    try:
+        return date.fromisoformat((raw or "")[:10])
+    except ValueError:
         return None
-    return (datetime.now(UTC) - item.requested_at).days
-
-
-def _format_episode_list(episodes: list[int]) -> str:
-    """'E04' / 'E04+E05+E06' / 'E04–E10 (7 Folgen)' depending on count.
-
-    The dense compact ranges keep the poster legible even for full-season packs."""
-    if not episodes:
-        return ""
-    if len(episodes) == 1:
-        return f"E{episodes[0]:02d}"
-    if len(episodes) <= 4:
-        return "+".join(f"E{e:02d}" for e in episodes)
-    return f"E{episodes[0]:02d}–E{episodes[-1]:02d} ({len(episodes)} Folgen)"
 
 
 def _format_season_title(
@@ -545,6 +540,6 @@ def _format_season_title(
     if len(episodes) == 1:
         return f"{series} — S{season:02d}E{episodes[0]:02d}"
     if episodes:
-        return f"{series} — S{season:02d} · {_format_episode_list(episodes)}"
+        return f"{series} — S{season:02d} · {format_episode_list(episodes)}"
     word = "Folge" if total_count == 1 else "Folgen"
     return f"{series} — Staffel {season} ({total_count} {word})"

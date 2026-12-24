@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -44,7 +44,8 @@ class PendingItem(BaseModel):
 
     download_client: str = Field("", description="qbittorrent, deluge, sabnzbd, ...")
     status: Literal[
-        "queued", "downloading", "completed", "failed", "paused", "searching", "not_found"
+        "queued", "downloading", "completed", "failed", "paused",
+        "searching", "upcoming", "not_found",
     ] = "queued"
 
     requested_by: str | None = Field(
@@ -55,16 +56,15 @@ class PendingItem(BaseModel):
         None, description="Jellyseerr request creation time (seerr-sourced items only)"
     )
 
+    available_from: date | None = Field(
+        None, description="Known release date in the future (status='upcoming' only)"
+    )
+
     poster_url: str = Field(
         ..., description="Path on jslsd to the overlay PNG, e.g. /api/poster/sonarr-12345.png"
     )
 
     last_updated: datetime = Field(default_factory=lambda: datetime.now().astimezone())
-
-    @property
-    def progress_bucket(self) -> int:
-        """Progress rounded down to nearest 5%, used for poster cache key."""
-        return int(self.progress_percent // 5) * 5
 
 
 class HealthResponse(BaseModel):

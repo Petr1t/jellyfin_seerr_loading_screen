@@ -3,7 +3,7 @@ using Microsoft.Extensions.Logging;
 namespace Jellyfin.Plugin.SeerrLoadingScreen;
 
 /// <summary>
-/// Second channel, next to "Coming Soon": approved Jellyseerr requests for which
+/// Second channel, next to the main one: approved Jellyseerr requests for which
 /// Sonarr/Radarr never found a release. They get their own shelf because they are
 /// a different kind of thing — nothing is coming, the user has to act.
 ///
@@ -19,10 +19,14 @@ public class NotFoundChannel : SeerrLoadingScreenChannel
     }
 
     public override string Name =>
-        Plugin.Instance?.Configuration.NotFoundLibraryName ?? "Leider nicht gefunden";
+        Plugin.Instance?.Configuration.NotFoundLibraryName ?? "Nicht gefunden";
 
     public override string Description =>
-        "Angefragte Titel, zu denen kein Release gefunden wurde.";
+        "Angefragte Titel, zu denen es bisher keine Quelle gibt.";
+
+    protected override string ImageName => "not_found.png";
+
+    protected override (string Kind, string Name) EmptyNote => ("not_found", "Alles gefunden");
 
     protected override bool Includes(PendingItem p) => p.Status == "not_found";
 }

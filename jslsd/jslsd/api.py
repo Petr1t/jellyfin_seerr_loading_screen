@@ -12,6 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from .config import Config
 from .models import HealthResponse, PendingItem
 from .poller import Poller
+from .texts import STATUS, accent, human_eta, human_size
 
 log = logging.getLogger(__name__)
 
@@ -40,7 +41,7 @@ def create_app(config: Config | None = None) -> FastAPI:
         source: str | None = Query(None, pattern="^(sonarr|radarr|seerr)$"),
         status: str | None = Query(
             None,
-            pattern="^(queued|downloading|completed|failed|paused|searching|not_found)$",
+            pattern="^(queued|downloading|completed|failed|paused|searching|upcoming|not_found)$",
         ),
         requested_by: str | None = Query(None),
     ) -> list[PendingItem]:
@@ -63,7 +64,8 @@ def create_app(config: Config | None = None) -> FastAPI:
             "completed": 3,
             "failed": 4,
             "searching": 5,
-            "not_found": 6,
+            "upcoming": 6,
+            "not_found": 7,
         }
         items.sort(
             key=lambda i: (
@@ -99,6 +101,17 @@ def create_app(config: Config | None = None) -> FastAPI:
         )
         return FileResponse(path, media_type="image/png")
 
+    @app.get("/api/note/{kind}.png")
+    async def get_note(kind: str) -> FileResponse:
+        """Shown in place of an empty channel."""
+        if kind not in _NOTES:
+            raise HTTPException(404, detail=f"unknown note: {kind}")
+        label, value = _NOTES[kind]
+        path = await poller.posters.generate_info_tile(
+            item_id="note", kind=kind, label=label, value=value
+        )
+        return FileResponse(path, media_type="image/png")
+
     @app.post("/api/items/{item_id}/blocklist")
     async def blocklist_item(item_id: str) -> JSONResponse:
         """Blocklist every queue record this item aggregates. Sonarr will then
@@ -130,24 +143,10 @@ def create_app(config: Config | None = None) -> FastAPI:
     return app
 
 
-_STATUS_ACCENT: dict[str, tuple[int, int, int]] = {
-    "downloading": (60, 200, 130),
-    "queued": (140, 140, 140),
-    "completed": (30, 144, 255),
-    "failed": (220, 60, 60),
-    "paused": (200, 160, 60),
-    "searching": (100, 140, 200),
-    "not_found": (90, 90, 100),
-}
-
-_STATUS_LABEL: dict[str, str] = {
-    "downloading": "LIVE",
-    "queued": "QUEUED",
-    "completed": "READY",
-    "failed": "FAILED",
-    "paused": "PAUSED",
-    "searching": "SUCHT…",
-    "not_found": "NICHT GEFUNDEN",
+# Keep in step with the plugin's EmptyName values.
+_NOTES: dict[str, tuple[str, str]] = {
+    "coming": ("Demnächst", "Gerade lädt nichts"),
+    "not_found": ("Nicht gefunden", "Alles gefunden"),
 }
 
 
@@ -155,36 +154,24 @@ def _tile_spec(
     kind: str, item: PendingItem
 ) -> tuple[str, str, tuple[int, int, int] | None] | None:
     """Map (kind, item) → (label, value, accent_rgb)."""
-    from .posters import _human_eta  # local import avoids API↔posters coupling at module load
-
     if kind == "status":
-        return ("Status", _STATUS_LABEL.get(item.status, item.status.upper()),
-                _STATUS_ACCENT.get(item.status))
+        return ("Status", STATUS[item.status][0], accent(item.status))
     if kind == "progress":
-        if item.status == "not_found":
+        if item.source == "seerr":
             return None
-        return ("Fortschritt", f"{item.progress_percent:.0f}%", None)
+        return ("Fortschritt", f"{item.progress_percent:.0f} %", None)
     if kind == "eta":
         if item.eta_seconds is None:
             return None
-        return ("ETA", _human_eta(item.eta_seconds), None)
+        return ("Restzeit", human_eta(item.eta_seconds), None)
     if kind == "size":
-        if item.size_total_bytes <= 0:
-            return None
-        total_gb = item.size_total_bytes / 1024**3
-        done_gb = (item.size_total_bytes - item.size_left_bytes) / 1024**3
-        return ("Größe", f"{done_gb:.1f} / {total_gb:.1f} GB", None)
-    if kind == "client":
-        if not item.download_client:
-            return None
-        return ("Download via", item.download_client, None)
+        total = human_size(item.size_total_bytes)
+        return ("Größe", total, None) if total else None
     if kind == "requester":
         if not item.requested_by:
             return None
         return ("Angefragt von", item.requested_by, None)
     if kind == "blocklist":
-        # Red accent → reads as a destructive/action tile. The C# detail-view
-        # only emits this tile for stuck items (paused/failed), so the visual
-        # always lines up with an actionable state.
-        return ("Aktion", "Blocklist + Re-Search", (220, 60, 60))
+        # The plugin only offers this tile for stuck items (paused/failed).
+        return ("Hängt der Download?", "Andere Quelle suchen", accent("failed"))
     return None

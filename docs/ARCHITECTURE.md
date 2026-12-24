@@ -105,7 +105,7 @@ plugin/
                               ▼
                        VirtualItemProvider.cs
                        creates/updates virtual BaseItem in
-                       a virtual library "📥 Coming Soon"
+                       a virtual library "Demnächst"
                               │
                               ▼
                        FileTransformation hook

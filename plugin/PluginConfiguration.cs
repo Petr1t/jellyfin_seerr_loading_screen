@@ -17,11 +17,11 @@ public class PluginConfiguration : BasePluginConfiguration
     public bool ShowAllUsers { get; set; } = true;
 
     /// <summary>Display name of the virtual library that hosts pending items.</summary>
-    public string VirtualLibraryName { get; set; } = "📥 Coming Soon";
+    public string VirtualLibraryName { get; set; } = "Demnächst";
 
     /// <summary>Display name of the second virtual library, listing requests without a release.</summary>
-    public string NotFoundLibraryName { get; set; } = "🔍 Leider nicht gefunden";
+    public string NotFoundLibraryName { get; set; } = "Nicht gefunden";
 
-    /// <summary>If true, hide items that have completed (vs showing them with READY badge for 5min).</summary>
+    /// <summary>If true, hide items that have completed (vs showing them for another 5min).</summary>
     public bool HideCompleted { get; set; } = false;
 }

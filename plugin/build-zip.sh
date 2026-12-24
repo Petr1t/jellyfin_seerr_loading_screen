@@ -9,7 +9,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-VERSION="0.3.0"
+VERSION="0.4.0"
 DIST_DIR="$SCRIPT_DIR/dist"
 PKG_NAME="Jellyfin.Plugin.SeerrLoadingScreen"
 ZIP_NAME="${PKG_NAME}-${VERSION}.zip"
@@ -40,7 +40,7 @@ cat > "$DIST_DIR/meta.json" <<JSON
   "overview": "Surfaces Jellyseerr-requested media via Sonarr/Radarr queue as virtual Jellyfin library items with live progress overlay.",
   "targetAbi": "12.0.0.0",
   "version": "${VERSION}.0",
-  "changelog": "v${VERSION}: retarget to Jellyfin 12 (net10.0, Jellyfin.Controller/Model 12.0.0). No plugin source changes were required for the Jellyfin 12 API surface.",
+  "changelog": "v${VERSION}: redesigned posters and tiles, channel artwork, unreleased titles, posters preloaded so cards are never cropped.",
   "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%S.0000000Z)",
   "checksum": "${CHECKSUM}",
   "sourceUrl": "https://github.com/Petr1t/jellyfin_seerr_loading_screen/releases/download/v${VERSION}/${ZIP_NAME}"

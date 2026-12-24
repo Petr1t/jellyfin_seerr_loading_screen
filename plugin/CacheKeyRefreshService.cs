@@ -1,6 +1,11 @@
 using System;
 using System.Threading;
 using System.Threading.Tasks;
+using MediaBrowser.Controller.Channels;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Library;
+using MediaBrowser.Model.Channels;
+using MediaBrowser.Model.Entities;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
@@ -23,6 +28,8 @@ namespace Jellyfin.Plugin.SeerrLoadingScreen;
 public class CacheKeyRefreshService : IHostedService, IAsyncDisposable
 {
     private readonly SeerrLoadingScreenChannel[] _channels;
+    private readonly IChannelManager _channelManager;
+    private readonly ILibraryManager _libraryManager;
     private readonly ILogger<CacheKeyRefreshService> _log;
     private CancellationTokenSource? _cts;
     private Task? _loop;
@@ -30,11 +37,15 @@ public class CacheKeyRefreshService : IHostedService, IAsyncDisposable
     public CacheKeyRefreshService(
         SeerrLoadingScreenChannel comingSoon,
         NotFoundChannel notFound,
+        IChannelManager channelManager,
+        ILibraryManager libraryManager,
         ILogger<CacheKeyRefreshService> log)
     {
         // Both channels hold their own cache key over their own subset of the
         // daemon's items, so each needs its own tick.
         _channels = new SeerrLoadingScreenChannel[] { comingSoon, notFound };
+        _channelManager = channelManager;
+        _libraryManager = libraryManager;
         _log = log;
     }
 
@@ -93,6 +104,35 @@ public class CacheKeyRefreshService : IHostedService, IAsyncDisposable
         GC.SuppressFinalize(this);
     }
 
+    /// <summary>
+    /// Create the channel's items and store their posters before anyone looks.
+    /// Jellyfin only knows a poster's size once it has downloaded it; until then
+    /// the web UI falls back to square cards and crops the status block away.
+    /// Every state change yields new items, so that hit nearly every visit.
+    /// </summary>
+    private async Task WarmImagesAsync(string channelName, CancellationToken ct)
+    {
+        var channels = await _channelManager.GetChannelsInternalAsync(new ChannelQuery()).ConfigureAwait(false);
+        var channel = channels.Items.FirstOrDefault(c => c.Name == channelName);
+        if (channel is null)
+        {
+            return;
+        }
+
+        var result = await _channelManager.GetChannelItemsInternal(
+            new InternalItemsQuery { ChannelIds = new[] { channel.Id } },
+            new Progress<double>(),
+            ct).ConfigureAwait(false);
+        foreach (var item in result.Items)
+        {
+            var image = item.GetImageInfo(ImageType.Primary, 0);
+            if (image is not null && !image.IsLocalFile)
+            {
+                await _libraryManager.ConvertImageToLocal(item, image, 0).ConfigureAwait(false);
+            }
+        }
+    }
+
     private async Task RunLoopAsync(CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
@@ -115,7 +155,10 @@ public class CacheKeyRefreshService : IHostedService, IAsyncDisposable
             {
                 foreach (var channel in _channels)
                 {
-                    await channel.RefreshCacheVersionAsync(ct).ConfigureAwait(false);
+                    if (await channel.RefreshCacheVersionAsync(ct).ConfigureAwait(false))
+                    {
+                        await WarmImagesAsync(channel.Name, ct).ConfigureAwait(false);
+                    }
                 }
             }
             catch (Exception ex) when (ex is not OperationCanceledException)

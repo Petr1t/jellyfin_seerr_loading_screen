@@ -1,7 +1,7 @@
 """Poster generation: fetch base art, overlay progress bar + text, cache to disk.
 
-Cache key is (item_id, progress_bucket) where bucket = floor(progress / 5) * 5.
-That gives at most 21 PNGs per item lifecycle (0, 5, 10, ..., 100), which is fine.
+Cache key is (item_id, progress_bucket, status) where bucket = floor(progress / 5) * 5.
+That gives at most 21 PNGs per download (0, 5, 10, ..., 100), which is fine.
 """
 
 from __future__ import annotations
@@ -11,12 +11,18 @@ import io
 import logging
 import os
 import time
+from functools import lru_cache
 from pathlib import Path
 
 import httpx
-from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageOps
+
+from .models import PendingItem
+from .texts import accent, details, headline, human_eta
 
 log = logging.getLogger(__name__)
+
+_FONT_PATH = Path(__file__).parent / "fonts" / "PlusJakartaSans.ttf"
 
 # Every progress step and request age is a new file. Posters still in use are
 # re-rendered on the next poll, so anything older can go.
@@ -55,47 +61,16 @@ class PosterGenerator:
             path.unlink(missing_ok=True)
         return len(stale)
 
-    async def get_or_generate(
-        self,
-        item_id: str,
-        progress_percent: float,
-        eta_seconds: int | None,
-        status: str,
-        art_url: str | None,
-        title: str,
-        subtitle: str | None = None,
-        age_days: int | None = None,
-    ) -> Path:
-        out_path = self.cache_dir / poster_cache_key(
-            item_id, progress_percent, status, age_days
-        )
-
+    async def get_or_generate(self, item: PendingItem, art_url: str | None) -> Path:
+        out_path = self.cache_dir / poster_cache_key(item)
         if out_path.exists() and out_path.stat().st_size > 0:
             return out_path
-
-        base = await self._load_base_art(item_id, art_url)
-        rendered = self._render(
-            base=base,
-            progress_percent=progress_percent,
-            eta_seconds=eta_seconds,
-            status=status,
-            title=title,
-            subtitle=subtitle,
-        )
-        # Atomic write: render to temp file in the same dir, then rename. Prevents
-        # a half-written PNG from being served if the process dies mid-save (the
-        # >0 size check above would happily return a truncated file otherwise).
-        tmp_path = out_path.with_suffix(out_path.suffix + f".tmp.{os.getpid()}")
-        try:
-            rendered.save(tmp_path, format="PNG", optimize=True)
-            os.replace(tmp_path, out_path)
-        except Exception:
-            tmp_path.unlink(missing_ok=True)
-            raise
+        base = await self._load_base_art(item.id, art_url)
+        _save_atomic(self._render(base, item), out_path)
         return out_path
 
-    async def _load_base_art(self, item_id: str, art_url: str | None) -> Image.Image:
-        """Fetch base poster art. Falls back to solid placeholder.
+    async def _load_base_art(self, item_id: str, art_url: str | None) -> Image.Image | None:
+        """Fetch base poster art, None if there is none.
 
         Art is cached by URL so multiple items pointing at the same series
         poster only trigger one upstream fetch.
@@ -118,182 +93,72 @@ class PosterGenerator:
                 except Exception as e:  # noqa: BLE001 — Pillow can throw various
                     log.warning("Art decode failed for %s: %s", item_id, e)
 
-        return self._placeholder()
+        return None
 
-    def _placeholder(self) -> Image.Image:
-        return Image.new("RGB", self.size, color=(20, 30, 40))
+    def _render(self, base: Image.Image | None, item: PendingItem) -> Image.Image:
+        """Artwork on top, one status block at the bottom.
 
-    def _render(
-        self,
-        base: Image.Image,
-        progress_percent: float,
-        eta_seconds: int | None,
-        status: str,
-        title: str,
-        subtitle: str | None = None,
-    ) -> Image.Image:
-        if status == "not_found":
-            # Desaturate + darken: the item reads as "given up on" at a glance,
-            # even in a grid of live downloads.
-            faded = ImageEnhance.Brightness(ImageOps.grayscale(base).convert("RGB"))
-            img = faded.enhance(0.55).convert("RGBA")
-        else:
-            img = base.copy().convert("RGBA")
-        w, h = img.size
-
-        # Font sizes scale with the shortest side so the layout looks the same
-        # whether the poster is 400×600 (legacy) or 600×900 (new default).
+        Jellyfin prints the title below every card, so it only goes onto the
+        poster when there is no artwork to recognise the item by.
+        """
+        w, h = self.size
         unit = min(w, h) / 600.0
-        f_title = _font(int(38 * unit))
-        f_pct = _font(int(72 * unit))   # main progress number — was 22, now huge
-        f_eta = _font(int(44 * unit))   # ETA — was 18, now reads at thumbnail size
-        f_sub = _font(int(22 * unit))
-        f_badge = _font(int(26 * unit))
-
-        # Bigger scrim — the bottom half needs to fit a much larger ETA + %.
-        scrim_h = int(h * 0.55)
-        scrim = Image.new("RGBA", (w, scrim_h), (0, 0, 0, 0))
-        sr, sg, sb = self.surface_rgb
-        for y in range(scrim_h):
-            alpha = int(245 * (y / scrim_h) ** 1.4)
-            ImageDraw.Draw(scrim).line([(0, y), (w, y)], fill=(sr, sg, sb, alpha))
-        img.paste(scrim, (0, h - scrim_h), scrim)
-
-        d = ImageDraw.Draw(img)
         pad = int(40 * unit)
+        img = base or Image.new("RGB", self.size, color=self.surface_rgb)
+        if item.status == "not_found":
+            grey = ImageOps.grayscale(img).convert("RGB")
+            img = ImageEnhance.Brightness(grey).enhance(0.6)
+        img = img.convert("RGB")
+        self._scrim(img)
+        d = ImageDraw.Draw(img)
 
-        # Status badge top-right
-        badge_text, badge_color = _status_badge(status)
-        bbox = d.textbbox((0, 0), badge_text, font=f_badge)
-        bw = bbox[2] - bbox[0]
-        bh = bbox[3] - bbox[1]
-        bx = w - bw - pad
-        by = pad - int(8 * unit)
-        d.rounded_rectangle(
-            [bx - int(16 * unit), by - int(8 * unit),
-             bx + bw + int(16 * unit), by + bh + int(14 * unit)],
-            radius=int(14 * unit), fill=badge_color
-        )
-        d.text((bx, by), badge_text, fill=(255, 255, 255), font=f_badge)
+        if base is None:
+            f_title = _font(52 * unit, 700)
+            for i, line in enumerate(_wrap_title(item.title, f_title, w - 2 * pad, d, 4)):
+                d.text((pad, pad + i * int(66 * unit)), line, fill=(255, 255, 255), font=f_title)
 
-        if status == "not_found":
-            # No progress to show — say plainly what happened instead.
-            f_msg = _font(int(46 * unit))
-            msg = "Leider nicht gefunden"
-            mb = d.textbbox((0, 0), msg, font=f_msg)
-            d.text(
-                ((w - (mb[2] - mb[0])) // 2, int(h * 0.62)),
-                msg,
-                fill=(255, 255, 255),
-                font=f_msg,
-            )
-            if subtitle:
-                sb_box = d.textbbox((0, 0), subtitle, font=f_sub)
-                d.text(
-                    ((w - (sb_box[2] - sb_box[0])) // 2, int(h * 0.62) + int(64 * unit)),
-                    subtitle,
-                    fill=(205, 205, 210),
-                    font=f_sub,
-                )
-            title_lines = _wrap_title(title, f_title, w - 2 * pad, d)
-            line_h = f_title.size + int(8 * unit)
-            title_top = h - pad - len(title_lines) * line_h
-            for i, line in enumerate(title_lines):
-                lb = d.textbbox((0, 0), line, font=f_title)
-                d.text(
-                    ((w - (lb[2] - lb[0])) // 2, title_top + i * line_h),
-                    line,
-                    fill=(235, 235, 235),
-                    font=f_title,
-                )
-            return img.convert("RGB")
+        # Bottom-up: details, headline, then bar or colour mark above it.
+        y = h - pad
+        f_detail = _font(33 * unit, 500)
+        for line in reversed(details(item)):
+            y -= int(44 * unit)
+            text = _wrap_title(line, f_detail, w - 2 * pad, d, 1)[0]
+            d.text((pad, y), text, fill=(200, 203, 212), font=f_detail)
 
-        # Bottom block layout (bottom-up):
-        #   |  72% (huge)            ETA 12m (huge)  |  ← progress row
-        #   |======== progress bar ================  |
-        #   |  subtitle (12 Folgen · 24.3 GB)        |
-        #   |  title (auto-wrap 2 lines)             |
-        bar_h = int(44 * unit)
-        bar_gap = int(28 * unit)
-        bottom_margin = pad + int(8 * unit)
-        progress_row_h = max(f_pct.size, f_eta.size)
-        bar_y1 = h - bottom_margin - progress_row_h - bar_gap
-        bar_y0 = bar_y1 - bar_h
-        bar_x0, bar_x1 = pad, w - pad
-        bar_radius = bar_h // 2
+        accent_rgb = self.accent_rgb if item.status == "downloading" else accent(item.status)
+        text = headline(item)
+        size = (76 if item.status == "downloading" else 50) * unit
+        while _font(size, 700).getlength(text) > w - 2 * pad:
+            size -= 2
+        f_head = _font(size, 700)
+        y -= int(20 * unit)
+        d.text((pad, y), text, fill=(255, 255, 255), font=f_head, anchor="ls")
+        if item.status == "downloading" and item.eta_seconds is not None:
+            d.text((w - pad, y), human_eta(item.eta_seconds), fill=(230, 232, 238),
+                   font=_font(38 * unit, 600), anchor="rs")
+        y -= int(size * 0.76) + int(26 * unit)
 
-        # Big progress row UNDER the bar
-        pct_y = bar_y1 + bar_gap
-        if status == "searching":
-            # Nothing is downloading yet — a 0% bar would read as "stuck".
-            d.text((pad, pct_y), "Suche läuft…", fill=(255, 255, 255), font=f_eta)
+        bar_h = int(12 * unit)
+        if item.status == "downloading":
+            box = [pad, y - bar_h, w - pad, y]
+            d.rounded_rectangle(box, radius=bar_h // 2, fill=(70, 74, 84))
+            filled = int((w - 2 * pad) * min(item.progress_percent, 100) / 100)
+            if filled >= bar_h:
+                box[2] = pad + filled
+                d.rounded_rectangle(box, radius=bar_h // 2, fill=accent_rgb)
         else:
-            pct_text = f"{progress_percent:.0f}%"
-            d.text((pad, pct_y), pct_text, fill=(255, 255, 255), font=f_pct)
+            d.rounded_rectangle([pad, y - bar_h, pad + int(64 * unit), y],
+                                radius=bar_h // 2, fill=accent_rgb)
+        return img
 
-        if eta_seconds is not None:
-            eta_text = f"ETA  {_human_eta(eta_seconds)}"
-            ebbox = d.textbbox((0, 0), eta_text, font=f_eta)
-            ew = ebbox[2] - ebbox[0]
-            eta_y = pct_y + (f_pct.size - f_eta.size) // 2
-            d.text(
-                (w - ew - pad, eta_y),
-                eta_text,
-                fill=(245, 245, 245),
-                font=f_eta,
-            )
-
-        # Track (dark, inset)
-        if status != "searching":
-            d.rounded_rectangle(
-                [bar_x0, bar_y0, bar_x1, bar_y1],
-                radius=bar_radius,
-                fill=(28, 28, 36),
-                outline=(255, 255, 255, 30),
-                width=1,
-            )
-
-        fill_width = int((bar_x1 - bar_x0) * (progress_percent / 100.0))
-        if fill_width > bar_radius * 2:
-            ar, ag, ab = self.accent_rgb
-            glow = Image.new("RGBA", img.size, (0, 0, 0, 0))
-            gd = ImageDraw.Draw(glow)
-            gd.rounded_rectangle(
-                [bar_x0 - 8, bar_y0 - 8, bar_x0 + fill_width + 8, bar_y1 + 8],
-                radius=bar_radius + 8,
-                fill=(ar, ag, ab, 120),
-            )
-            glow = glow.filter(ImageFilter.GaussianBlur(radius=10))
-            img = Image.alpha_composite(img, glow)
-            d = ImageDraw.Draw(img)
-
-            d.rounded_rectangle(
-                [bar_x0, bar_y0, bar_x0 + fill_width, bar_y1],
-                radius=bar_radius,
-                fill=(ar, ag, ab, 255),
-            )
-
-        # Subtitle just above the bar
-        sub_y = bar_y0 - int(36 * unit)
-        if subtitle:
-            d.text((pad, sub_y), subtitle, fill=(215, 215, 215), font=f_sub)
-            title_baseline = sub_y - int(12 * unit)
-        else:
-            title_baseline = bar_y0 - int(16 * unit)
-
-        # Title (auto-wrap, anchored above subtitle)
-        title_lines = _wrap_title(title, f_title, w - 2 * pad, d)
-        line_h = f_title.size + int(8 * unit)
-        title_top = title_baseline - len(title_lines) * line_h
-        for i, line in enumerate(title_lines):
-            d.text(
-                (pad, title_top + i * line_h),
-                line,
-                fill=(255, 255, 255),
-                font=f_title,
-            )
-
-        return img.convert("RGB")
+    def _scrim(self, img: Image.Image) -> None:
+        """Darken the bottom half so the status block is readable on any artwork."""
+        w, h = img.size
+        scrim_h = int(h * 0.55)
+        mask = Image.new("L", (1, scrim_h))
+        mask.putdata([int(250 * min(1.0, (y / scrim_h) * 1.45) ** 1.3) for y in range(scrim_h)])
+        img.paste(Image.new("RGB", (w, scrim_h), self.surface_rgb), (0, h - scrim_h),
+                  mask.resize((w, scrim_h)))
 
     async def generate_info_tile(
         self,
@@ -303,76 +168,62 @@ class PosterGenerator:
         value: str,
         accent: tuple[int, int, int] | None = None,
     ) -> Path:
-        """Render a single info tile (label + big value) used for the
-        sub-folder detail view. Cached by (item_id, kind, value)."""
-        slug = "".join(c if c.isalnum() else "_" for c in value)[:40]
-        cache_key = f"{safe_filename_id(item_id)}__tile_{kind}_{slug}.png"
-        out_path = self.cache_dir / cache_key
+        """Render a text tile (small label + large value): detail view and
+        the note shown in an empty channel."""
+        digest = hashlib.sha1(f"{label}|{value}".encode(), usedforsecurity=False).hexdigest()[:10]
+        out_path = self.cache_dir / f"{safe_filename_id(item_id)}__v2__tile_{kind}_{digest}.png"
         if out_path.exists() and out_path.stat().st_size > 0:
             return out_path
 
         w, h = self.size
         unit = min(w, h) / 600.0
-        bg = self.surface_rgb
-        accent_rgb = accent or self.accent_rgb
-
-        img = Image.new("RGB", (w, h), color=bg)
+        pad = int(48 * unit)
+        img = Image.new("RGB", (w, h), color=self.surface_rgb)
         d = ImageDraw.Draw(img)
 
-        # Top accent stripe
-        d.rectangle([0, 0, w, int(8 * unit)], fill=accent_rgb)
-
-        f_label = _font(int(34 * unit))
-        f_value = _font(int(96 * unit))
-
-        # Label centred at the top third
-        lb = d.textbbox((0, 0), label, font=f_label)
-        lw = lb[2] - lb[0]
-        d.text(
-            ((w - lw) // 2, int(80 * unit)),
-            label.upper(),
-            fill=(200, 200, 210),
-            font=f_label,
-        )
-
-        # Value centred in the middle — auto-shrinks if too wide
-        f_actual = f_value
-        for size in (96, 84, 72, 60, 48, 40):
-            f_actual = _font(int(size * unit))
-            vb = d.textbbox((0, 0), value, font=f_actual)
-            if vb[2] - vb[0] <= w - int(48 * unit):
+        size = 84 * unit
+        while True:
+            f_value = _font(size, 700)
+            lines = _wrap_title(value, f_value, w - 2 * pad, d, 5)
+            fits = not lines[-1].endswith("…") and all(
+                f_value.getlength(line) <= w - 2 * pad for line in lines
+            )
+            if fits or size <= 40 * unit:
                 break
-        vb = d.textbbox((0, 0), value, font=f_actual)
-        vw = vb[2] - vb[0]
-        vh = vb[3] - vb[1]
-        d.text(
-            ((w - vw) // 2, (h - vh) // 2),
-            value,
-            fill=(255, 255, 255),
-            font=f_actual,
+            size -= 4
+        line_h = int(size * 1.22)
+        y = (h - len(lines) * line_h) // 2
+        d.rounded_rectangle(
+            [pad, y - int(96 * unit), pad + int(64 * unit), y - int(84 * unit)],
+            radius=int(6 * unit), fill=accent or self.accent_rgb,
         )
+        d.text((pad, y - int(58 * unit)), label, fill=(170, 175, 186), font=_font(32 * unit, 500))
+        for i, line in enumerate(lines):
+            d.text((pad, y + i * line_h), line, fill=(255, 255, 255), font=f_value)
 
-        tmp_path = out_path.with_suffix(out_path.suffix + f".tmp.{os.getpid()}")
-        try:
-            img.save(tmp_path, format="PNG", optimize=True)
-            os.replace(tmp_path, out_path)
-        except Exception:
-            tmp_path.unlink(missing_ok=True)
-            raise
+        _save_atomic(img, out_path)
         return out_path
 
 
-def poster_cache_key(
-    item_id: str, progress_percent: float, status: str, age_days: int | None = None
-) -> str:
-    """Cache filename for one poster state.
+def _save_atomic(img: Image.Image, out_path: Path) -> None:
+    """Render to a temp file in the same dir, then rename. Prevents a
+    half-written PNG from being served if the process dies mid-save (the
+    >0 size check would happily return a truncated file otherwise)."""
+    tmp_path = out_path.with_suffix(out_path.suffix + f".tmp.{os.getpid()}")
+    try:
+        img.save(tmp_path, format="PNG", optimize=True)
+        os.replace(tmp_path, out_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
-    age_days is part of the key for request-age items ('Angefragt vor N Tagen'),
-    so the rendered subtitle can't go stale while the item sits in the cache.
-    """
-    bucket = int(progress_percent // 5) * 5
-    suffix = f"__d{age_days}" if age_days is not None else ""
-    return f"{safe_filename_id(item_id)}__p{bucket:03d}__{status}{suffix}.png"
+
+def poster_cache_key(item: PendingItem) -> str:
+    """Cache filename for one poster state. 'v2' is the design generation: bump
+    it (and the one in the plugin's VersionedId) when the layout changes."""
+    bucket = int(item.progress_percent // 5) * 5
+    date = f"__{item.available_from:%Y%m%d}" if item.available_from else ""
+    return f"{safe_filename_id(item.id)}__v2__p{bucket:03d}__{item.status}{date}.png"
 
 
 def safe_filename_id(item_id: str) -> str:
@@ -385,30 +236,11 @@ def safe_filename_id(item_id: str) -> str:
 _safe_id = safe_filename_id
 
 
-def _font(size: int) -> ImageFont.ImageFont:
-    """Try a few common fonts, fall back to PIL default."""
-    for candidate in [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-        "/Library/Fonts/Arial Bold.ttf",
-    ]:
-        try:
-            return ImageFont.truetype(candidate, size=size)
-        except OSError:
-            continue
-    return ImageFont.load_default()
-
-
-def _status_badge(status: str) -> tuple[str, tuple[int, int, int, int]]:
-    return {
-        "queued": ("QUEUED", (140, 140, 140, 220)),
-        "downloading": ("LIVE", (60, 200, 130, 220)),
-        "completed": ("READY", (30, 144, 255, 220)),
-        "failed": ("FAILED", (220, 60, 60, 220)),
-        "paused": ("PAUSED", (200, 160, 60, 220)),
-        "searching": ("SUCHT…", (100, 140, 200, 220)),
-        "not_found": ("NICHT GEFUNDEN", (90, 90, 100, 230)),
-    }.get(status, ("PENDING", (140, 140, 140, 220)))
+@lru_cache(maxsize=64)
+def _font(size: float, weight: int) -> ImageFont.FreeTypeFont:
+    font = ImageFont.truetype(_FONT_PATH, size=round(size))
+    font.set_variation_by_axes([weight])
+    return font
 
 
 def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
@@ -419,45 +251,23 @@ def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
 
 
 def _wrap_title(
-    text: str, font: ImageFont.ImageFont, max_width: int, d: ImageDraw.ImageDraw
+    text: str, font: ImageFont.FreeTypeFont, max_width: int, d: ImageDraw.ImageDraw, max_lines: int
 ) -> list[str]:
-    """Word-wrap to at most 2 lines; only add ellipsis if something is truncated."""
+    """Word-wrap to at most max_lines; the last one ends in '…' if text is left over."""
     words = text.split()
-    lines: list[str] = []
-    current = ""
-    used = 0
-    for word in words:
-        candidate = f"{current} {word}".strip()
-        bbox = d.textbbox((0, 0), candidate, font=font)
-        if bbox[2] - bbox[0] <= max_width:
-            current = candidate
-            used += 1
+    lines = [words.pop(0) if words else ""]
+    while words:
+        candidate = f"{lines[-1]} {words[0]}"
+        if d.textlength(candidate, font=font) <= max_width:
+            lines[-1] = candidate
+        elif len(lines) < max_lines:
+            lines.append(words[0])
         else:
-            if current:
-                lines.append(current)
-                current = ""
-                if len(lines) >= 2:
-                    break
-            current = word
-            used += 1
-    if current and len(lines) < 2:
-        lines.append(current)
-    elif current:
-        used -= 1  # last word didn't fit
-    # Ellipsis only if real overflow remains
-    if used < len(words) and len(lines) == 2:
-        last = lines[1]
-        while d.textbbox((0, 0), last + "…", font=font)[2] > max_width and " " in last:
-            last = last.rsplit(" ", 1)[0]
-        lines[1] = last + "…"
+            break
+        words.pop(0)
+    last = lines[-1]
+    if words or d.textlength(last, font=font) > max_width:
+        while last and d.textlength(last + "…", font=font) > max_width:
+            last = last[:-1]
+        lines[-1] = last.rstrip() + "…"
     return lines
-
-
-def _human_eta(seconds: int) -> str:
-    if seconds < 60:
-        return f"{seconds}s"
-    if seconds < 3600:
-        return f"{seconds // 60}m"
-    hours = seconds // 3600
-    minutes = (seconds % 3600) // 60
-    return f"{hours}h {minutes}m"

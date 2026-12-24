@@ -82,14 +82,7 @@ async def _inject_demo(app) -> None:  # noqa: ANN001
     poller = app.state.poller
     for item in DEMO_ITEMS:
         poller.inject(item)
-        await poller.posters.get_or_generate(
-            item_id=item.id,
-            progress_percent=item.progress_percent,
-            eta_seconds=item.eta_seconds,
-            status=item.status,
-            art_url=None,
-            title=item.title,
-        )
+        await poller.posters.get_or_generate(item, art_url=None)
 
 
 if __name__ == "__main__":

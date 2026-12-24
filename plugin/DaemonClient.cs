@@ -42,7 +42,8 @@ public class DaemonClient
         }
     }
 
-    public async Task<IReadOnlyList<PendingItem>> ListAsync(CancellationToken ct = default)
+    /// <summary>Current items, or null when the daemon did not answer.</summary>
+    public async Task<IReadOnlyList<PendingItem>?> ListAsync(CancellationToken ct = default)
     {
         var url = $"{BaseUrl}/api/coming-soon";
         try
@@ -54,12 +55,12 @@ public class DaemonClient
         {
             // HttpClient.Timeout fired (10s) — daemon is up but slow/hung, distinct from caller-side cancel.
             _log.LogWarning(e, "jslsd timed out at {Url} after {TimeoutSeconds}s", url, _http.Timeout.TotalSeconds);
-            return Array.Empty<PendingItem>();
+            return null;
         }
         catch (HttpRequestException e)
         {
             _log.LogWarning(e, "jslsd unreachable at {Url} (status={Status})", url, e.StatusCode);
-            return Array.Empty<PendingItem>();
+            return null;
         }
     }
 
@@ -68,17 +69,13 @@ public class DaemonClient
     // lockstep with channel re-fetches. Without this the URL never changes and
     // Jellyfin keeps serving the very first poster it saw (e.g. 0% while the
     // daemon has long moved to 100%). The daemon ignores unknown query params.
-    public string PosterUrlFor(string itemId, double progressPercent, string status)
-    {
-        var bucket = ((int)(progressPercent / 5)) * 5;
-        return $"{BaseUrl}/api/poster/{itemId}.png?v={bucket:D3}{status}";
-    }
+    public string PosterUrlFor(PendingItem p) =>
+        $"{BaseUrl}/api/poster/{p.Id}.png?v=2{SeerrLoadingScreenChannel.VersionOf(p)}";
 
-    public string InfoTileUrlFor(string itemId, string kind, double progressPercent, string status)
-    {
-        var bucket = ((int)(progressPercent / 5)) * 5;
-        return $"{BaseUrl}/api/poster/{itemId}/tile/{kind}.png?v={bucket:D3}{status}";
-    }
+    public string InfoTileUrlFor(PendingItem p, string kind) =>
+        $"{BaseUrl}/api/poster/{p.Id}/tile/{kind}.png?v=2{SeerrLoadingScreenChannel.VersionOf(p)}";
+
+    public string NoteUrlFor(string kind) => $"{BaseUrl}/api/note/{kind}.png?v=2";
 
     private static string BaseUrl =>
         (Plugin.Instance?.Configuration.DaemonUrl ?? "http://localhost:7000").TrimEnd('/');

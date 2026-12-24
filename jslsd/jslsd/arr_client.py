@@ -105,6 +105,16 @@ class ArrClient:
     async def _fetch_media(self, queue_record: dict[str, Any]) -> dict[str, Any] | None:
         return None
 
+    async def _lookup(self, path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        """Library entries for an external id; empty when unknown or unreachable."""
+        try:
+            r = await self._get(path, params=params)
+            r.raise_for_status()
+            return r.json()
+        except (httpx.HTTPError, ValueError) as e:
+            log.warning("%s lookup %s failed: %s", self.source_name, params, e)
+            return []
+
     async def blocklist_queue(self, queue_id: int) -> None:
         """Remove a queue item and blocklist its release so Arr re-searches.
         Raises httpx.HTTPError on failure."""
@@ -127,6 +137,19 @@ class ArrClient:
 class SonarrClient(ArrClient):
     source_name = "sonarr"
 
+    async def has_seasons(self, tvdb_id: int, seasons: list[int]) -> bool:
+        """True when every aired episode of these seasons is on disk."""
+        found = await self._lookup("/api/v3/series", {"tvdbId": tvdb_id})
+        stats = {
+            s["seasonNumber"]: s.get("statistics") or {}
+            for series in found
+            for s in series.get("seasons", [])
+        }
+        return bool(seasons) and all(
+            0 < stats.get(n, {}).get("episodeCount", 0) <= stats[n].get("episodeFileCount", 0)
+            for n in seasons
+        )
+
     async def _fetch_media(self, queue_record: dict[str, Any]) -> dict[str, Any] | None:
         if queue_record.get("series"):
             return queue_record["series"]
@@ -144,6 +167,10 @@ class SonarrClient(ArrClient):
 
 class RadarrClient(ArrClient):
     source_name = "radarr"
+
+    async def has_movie(self, tmdb_id: int) -> bool:
+        found = await self._lookup("/api/v3/movie", {"tmdbId": tmdb_id})
+        return any(m.get("hasFile") for m in found)
 
     async def _fetch_media(self, queue_record: dict[str, Any]) -> dict[str, Any] | None:
         if "movie" in queue_record and queue_record["movie"]:

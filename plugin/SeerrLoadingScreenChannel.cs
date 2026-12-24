@@ -41,9 +41,15 @@ public class SeerrLoadingScreenChannel : IChannel, IHasCacheKey
     }
 
     public virtual string Name =>
-        Plugin.Instance?.Configuration.VirtualLibraryName ?? "Coming Soon";
+        Plugin.Instance?.Configuration.VirtualLibraryName ?? "Demnächst";
 
-    public virtual string Description => "Pending Sonarr/Radarr downloads with live progress.";
+    public virtual string Description => "Angefragte Titel, die gerade laden, gesucht werden oder noch erscheinen.";
+
+    /// <summary>Embedded artwork for the library tile.</summary>
+    protected virtual string ImageName => "coming.png";
+
+    /// <summary>Card shown instead of an empty page: daemon note id and card title.</summary>
+    protected virtual (string Kind, string Name) EmptyNote => ("coming", "Gerade lädt nichts");
 
     /// <summary>Which daemon items belong in this channel. Requests that were
     /// never found live in their own channel, so they are excluded here.</summary>
@@ -72,9 +78,15 @@ public class SeerrLoadingScreenChannel : IChannel, IHasCacheKey
     public bool IsEnabledFor(string userId) => true;
 
     public Task<DynamicImageResponse> GetChannelImage(ImageType type, CancellationToken ct) =>
-        Task.FromResult(new DynamicImageResponse { HasImage = false });
+        Task.FromResult(new DynamicImageResponse
+        {
+            HasImage = true,
+            Format = MediaBrowser.Model.Drawing.ImageFormat.Png,
+            Stream = typeof(Plugin).Assembly.GetManifestResourceStream(
+                $"{typeof(Plugin).Namespace}.Images.{ImageName}"),
+        });
 
-    public IEnumerable<ImageType> GetSupportedChannelImages() => Array.Empty<ImageType>();
+    public IEnumerable<ImageType> GetSupportedChannelImages() => new[] { ImageType.Primary };
 
     /// <summary>
     /// Returns the cache key for this user's view. We hash the current item set —
@@ -89,25 +101,26 @@ public class SeerrLoadingScreenChannel : IChannel, IHasCacheKey
     /// Called by <see cref="CacheKeyRefreshService"/> on a timer so the cache key
     /// changes even when no client has requested the channel since the last empty
     /// listing — which otherwise locks the channel into a permanent
-    /// "0 items, empty hash" state.
+    /// "0 items, empty hash" state. Returns true when the key changed.
     /// </summary>
-    internal async Task RefreshCacheVersionAsync(CancellationToken ct)
+    internal async Task<bool> RefreshCacheVersionAsync(CancellationToken ct)
     {
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cts.CancelAfter(TimeSpan.FromSeconds(5));
 
-        IReadOnlyList<PendingItem> pending;
+        IReadOnlyList<PendingItem>? pending;
         try
         {
             pending = await _daemon.ListAsync(cts.Token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            return;
-        }
         catch (OperationCanceledException)
         {
-            return;
+            return false;
+        }
+
+        if (pending is null)
+        {
+            return false; // daemon down: keep what Jellyfin has
         }
 
         // Hash the raw daemon response, not a per-user filtered subset:
@@ -122,7 +135,10 @@ public class SeerrLoadingScreenChannel : IChannel, IHasCacheKey
             _log.LogDebug("Cache key refresh: {Old} -> {New} ({Count} items)",
                 _lastDataVersion, newVersion, pending.Count);
             _lastDataVersion = newVersion;
+            return true;
         }
+
+        return false;
     }
 
     public async Task<ChannelItemResult> GetChannelItems(
@@ -167,16 +183,17 @@ public class SeerrLoadingScreenChannel : IChannel, IHasCacheKey
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cts.CancelAfter(TimeSpan.FromSeconds(5));
 
-        IReadOnlyList<PendingItem> pending;
+        IReadOnlyList<PendingItem>? answer = null;
         try
         {
-            pending = await _daemon.ListAsync(cts.Token).ConfigureAwait(false);
+            answer = await _daemon.ListAsync(cts.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
             _log.LogWarning("Daemon fetch timed out — returning empty channel");
-            pending = Array.Empty<PendingItem>();
         }
+
+        var pending = answer ?? Array.Empty<PendingItem>();
 
         var config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
 
@@ -192,6 +209,18 @@ public class SeerrLoadingScreenChannel : IChannel, IHasCacheKey
             .ToList();
 
         var items = filtered.Select(ToChannelItem).ToList();
+        // Only claim "nothing there" when the daemon actually said so.
+        if (items.Count == 0 && answer is not null)
+        {
+            items.Add(new ChannelItemInfo
+            {
+                Id = $"done-note-{EmptyNote.Kind}__v2",
+                Name = EmptyNote.Name,
+                Type = ChannelItemType.Folder,
+                ImageUrl = _daemon.NoteUrlFor(EmptyNote.Kind),
+                DateCreated = DateTime.UtcNow,
+            });
+        }
 
         // Update cache key based on the underlying queue state: id, status,
         // and 5%-bucket progress. Hashing only ids meant size/progress
@@ -221,15 +250,17 @@ public class SeerrLoadingScreenChannel : IChannel, IHasCacheKey
         // detail view we build in BuildDetailViewAsync below.
         Type = ChannelItemType.Folder,
         Overview = Overview(p),
-        ImageUrl = _daemon.PosterUrlFor(p.Id, p.ProgressPercent, p.Status),
+        ImageUrl = _daemon.PosterUrlFor(p),
         DateCreated = DateTime.UtcNow,
     };
 
-    private static string VersionedId(PendingItem p)
-    {
-        var bucket = ((int)(p.ProgressPercent / 5)) * 5;
-        return $"{p.Id}__v__p{bucket:D3}__{p.Status}";
-    }
+    // "v2" is the poster design generation, same as in the daemon's cache key.
+    private static string VersionedId(PendingItem p) =>
+        $"{p.Id}__v__v2__{VersionOf(p)}";
+
+    /// <summary>Everything that changes the poster, in 5% steps.</summary>
+    internal static string VersionOf(PendingItem p) =>
+        $"p{((int)(p.ProgressPercent / 5)) * 5:D3}__{p.Status}{p.AvailableFrom}";
 
     private static string StripVersionSuffix(string id)
     {
@@ -245,7 +276,8 @@ public class SeerrLoadingScreenChannel : IChannel, IHasCacheKey
         IReadOnlyList<PendingItem> pending;
         try
         {
-            pending = await _daemon.ListAsync(cts.Token).ConfigureAwait(false);
+            pending = await _daemon.ListAsync(cts.Token).ConfigureAwait(false)
+                      ?? Array.Empty<PendingItem>();
         }
         catch (OperationCanceledException)
         {
@@ -266,70 +298,43 @@ public class SeerrLoadingScreenChannel : IChannel, IHasCacheKey
         }
 
         var tiles = new List<ChannelItemInfo>();
-        void Add(string kind, string name, string overview, bool include = true)
+        void Add(string kind, string name, string overview = "", string prefix = "detail-")
         {
-            if (!include) return;
             tiles.Add(new ChannelItemInfo
             {
-                // Non-matching "detail-" prefix so a click goes back through the
-                // main code path (returns empty) rather than re-entering this
-                // detail builder recursively. Bucket+status suffix is included
-                // so the tile id changes when the underlying state changes —
-                // same image-cache trick as VersionedId above.
-                Id = $"detail-{p.Id}-{kind}__v__p{((int)(p.ProgressPercent / 5)) * 5:D3}__{p.Status}",
+                // The prefix routes a click: "detail-" is terminal, "action-blocklist-"
+                // dispatches to the daemon. The version suffix gives each state its own
+                // item id — same image-cache trick as VersionedId above.
+                Id = prefix == "detail-"
+                    ? $"detail-{p.Id}-{kind}__v__v2__{VersionOf(p)}"
+                    : $"{prefix}{p.Id}__v__v2__{VersionOf(p)}",
                 Name = name,
                 Type = ChannelItemType.Folder,
                 Overview = overview,
-                ImageUrl = _daemon.InfoTileUrlFor(p.Id, kind, p.ProgressPercent, p.Status),
+                ImageUrl = _daemon.InfoTileUrlFor(p, kind),
                 DateCreated = DateTime.UtcNow,
             });
         }
 
-        Add("status", $"Status: {StatusLabel(p.Status)}",
-            "Aktueller Zustand im Download-Client.");
-        // Nothing is downloading for a not-found request — the daemon returns
-        // no progress tile for it either.
-        Add("progress", $"{p.ProgressPercent:F0}% fertig",
-            "Fortschritt basierend auf bereits heruntergeladenen Bytes.",
-            include: p.Status != "not_found");
-        Add("eta", "ETA " + (p.EtaSeconds is { } e ? HumanEta(e) : "—"),
-            "Geschätzte Restzeit laut Download-Client.", include: p.EtaSeconds is not null);
-
-        if (p.SizeTotalBytes > 0)
-        {
-            var totalGb = p.SizeTotalBytes / 1024.0 / 1024.0 / 1024.0;
-            var doneGb = (p.SizeTotalBytes - p.SizeLeftBytes) / 1024.0 / 1024.0 / 1024.0;
-            Add("size", $"{doneGb:F1} / {totalGb:F1} GB",
-                "Gesamtgröße und bereits gesicherte Daten.");
-        }
-        Add("client", $"via {p.DownloadClient}",
-            "Download-Client, der diesen Job aktiv betreibt.",
-            include: !string.IsNullOrEmpty(p.DownloadClient));
-        Add("requester", $"Angefragt von {p.RequestedBy}",
-            "Jellyseerr-Nutzer, der die Anfrage gestellt hat.",
-            include: !string.IsNullOrEmpty(p.RequestedBy));
-
-        // Only stuck items get the action — no point offering blocklist for
-        // an active download. "paused" covers Sonarr's 'warning' state
-        // (stalled torrents, import-blocked) which is exactly when the user
-        // wants to nudge Sonarr to grab a different release.
+        // Only stuck items get the action — no point offering it for an active
+        // download. "paused" covers Sonarr's 'warning' state (stalled torrents,
+        // import-blocked).
         if (p.Status is "paused" or "failed")
         {
-            var bucket = ((int)(p.ProgressPercent / 5)) * 5;
-            tiles.Add(new ChannelItemInfo
-            {
-                // "action-blocklist-" prefix gets intercepted in GetChannelItems
-                // and dispatched to the daemon. Version suffix gives each
-                // state its own item id, matching the rest of the channel's
-                // image-cache-invalidation strategy.
-                Id = $"action-blocklist-{p.Id}__v__p{bucket:D3}__{p.Status}",
-                Name = "Blocklisten + neu suchen",
-                Type = ChannelItemType.Folder,
-                Overview = "Entfernt diesen Download bei Sonarr/Radarr und sperrt das Release. Beim nächsten Such-Lauf wird automatisch ein anderes Release gegriffen.",
-                ImageUrl = _daemon.InfoTileUrlFor(p.Id, "blocklist", p.ProgressPercent, p.Status),
-                DateCreated = DateTime.UtcNow,
-            });
+            Add("blocklist", "Andere Quelle suchen",
+                "Verwirft diesen Download und sucht den Titel in einer anderen Quelle.",
+                "action-blocklist-");
         }
+
+        Add("status", StatusLabel(p));
+        if (p.Source != "seerr")
+        {
+            Add("progress", $"{p.ProgressPercent:F0} % geladen");
+        }
+
+        if (p.EtaSeconds is not null) Add("eta", "Restzeit");
+        if (p.SizeTotalBytes > 100 * 1024 * 1024) Add("size", "Größe");
+        if (!string.IsNullOrEmpty(p.RequestedBy)) Add("requester", $"Angefragt von {p.RequestedBy}");
 
         return new ChannelItemResult
         {
@@ -359,12 +364,10 @@ public class SeerrLoadingScreenChannel : IChannel, IHasCacheKey
             // Terminal id (no "sonarr-"/"radarr-" prefix) so a click goes
             // straight to the empty branch — there is nothing further to show.
             Id = $"done-blocklist-{baseId}-{DateTime.UtcNow.Ticks}",
-            Name = result.Ok
-                ? $"{result.Succeeded} Eintrag/Einträge blocklistet"
-                : $"Teilweise fehlgeschlagen ({result.Succeeded} ok / {result.Failed} fehler)",
+            Name = result.Ok ? "Andere Quelle wird gesucht" : "Das hat nicht geklappt",
             Type = ChannelItemType.Folder,
             Overview = result.Ok
-                ? "Sonarr sucht beim nächsten Cycle nach einem anderen Release."
+                ? "Der bisherige Download ist verworfen."
                 : string.Join(" | ", result.Errors ?? Array.Empty<string>()),
             DateCreated = DateTime.UtcNow,
         };
@@ -375,58 +378,39 @@ public class SeerrLoadingScreenChannel : IChannel, IHasCacheKey
         };
     }
 
-    private static string StatusLabel(string s) => s switch
+    // Same wording as STATUS in the daemon's texts.py.
+    private static string StatusLabel(PendingItem p) => p.Status switch
     {
         "downloading" => "Lädt",
-        "queued" => "In Warteschlange",
-        "completed" => "Fertig",
-        "failed" => "Fehlgeschlagen",
-        "paused" => "Pausiert",
-        "searching" => "Suche läuft",
-        "not_found" => "Nicht gefunden",
-        _ => s,
+        "queued" => "Wartet auf Download",
+        "completed" => "Gleich da",
+        "failed" => "Download gescheitert",
+        "paused" => "Download hängt",
+        "searching" => "Wird gesucht",
+        "upcoming" when DateOnly.TryParse(p.AvailableFrom, out var day) => $"Ab {day:dd.MM.yyyy}",
+        "upcoming" => "Noch nicht erschienen",
+        "not_found" => "Bisher nicht gefunden",
+        _ => p.Status,
     };
 
     private static string DisplayName(PendingItem p) =>
-        p.Type == "tv" && p.Season is { } s && p.Episode is { } e && p.SeriesTitle is not null
-            ? $"{p.SeriesTitle} — S{s:D2}E{e:D2}"
-            : p.Title;
+        p.Season is not { } s || p.SeriesTitle is null ? p.Title
+        : p.Episode is { } e ? $"{p.SeriesTitle} — S{s:D2}E{e:D2}"
+        : $"{p.SeriesTitle} — Staffel {s}";
 
     private static string Overview(PendingItem p)
     {
-        var sb = new StringBuilder();
-        sb.Append(StatusBadge(p.Status)).Append(" · ");
-        if (p.Status == "not_found")
+        var sb = new StringBuilder(StatusLabel(p));
+        if (p.Status == "downloading") sb.Append($", {p.ProgressPercent:F0} %");
+        if (p.Status == "not_found") sb.Append(". Wir suchen weiter.");
+        if (p.RequestedAt is { } at) sb.Append($"\n\nAngefragt am {at.ToLocalTime():dd.MM.yyyy}");
+        if (!string.IsNullOrEmpty(p.RequestedBy))
         {
-            sb.Append("Kein Release gefunden");
-            if (p.RequestedAt is { } at) sb.Append(" — Anfrage vom ").Append(at.ToString("dd.MM.yyyy"));
+            sb.Append(p.RequestedAt is null ? "\n\nAngefragt von " : " von ").Append(p.RequestedBy);
         }
-        else
-        {
-            sb.AppendFormat("{0:F0}%", p.ProgressPercent);
-            if (p.EtaSeconds is { } eta) sb.Append(" · ETA ").Append(HumanEta(eta));
-        }
-        if (!string.IsNullOrEmpty(p.RequestedBy)) sb.Append("\n\nRequested by ").Append(p.RequestedBy);
-        if (!string.IsNullOrEmpty(p.DownloadClient)) sb.Append("\nVia ").Append(p.DownloadClient);
+
         return sb.ToString();
     }
-
-    private static string StatusBadge(string s) => s switch
-    {
-        "downloading" => "🟢 LIVE",
-        "queued" => "⚪ QUEUED",
-        "completed" => "🔵 READY",
-        "failed" => "🔴 FAILED",
-        "paused" => "🟡 PAUSED",
-        "searching" => "🔍 Suche läuft",
-        "not_found" => "⚫ Nicht gefunden",
-        _ => "⚪ PENDING",
-    };
-
-    private static string HumanEta(int s) =>
-          s < 60   ? $"{s}s"
-        : s < 3600 ? $"{s / 60}m"
-        :            $"{s / 3600}h {(s % 3600) / 60}m";
 
     /// <summary>Stable hash over (id, status, progress-bucket) — matches the
     /// daemon's poster cache buckets (5% steps), so Jellyfin re-fetches at
@@ -436,8 +420,7 @@ public class SeerrLoadingScreenChannel : IChannel, IHasCacheKey
         var sb = new StringBuilder();
         foreach (var p in items.OrderBy(x => x.Id, StringComparer.Ordinal))
         {
-            var bucket = (int)(p.ProgressPercent / 5) * 5;
-            sb.Append(p.Id).Append(':').Append(p.Status).Append(':').Append(bucket).Append('|');
+            sb.Append(p.Id).Append(':').Append(VersionOf(p)).Append('|');
         }
         var hash = SHA1.HashData(Encoding.UTF8.GetBytes(sb.ToString()));
         return Convert.ToHexString(hash)[..16];

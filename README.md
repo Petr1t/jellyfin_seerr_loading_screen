@@ -45,7 +45,7 @@ When you request a movie or TV show via Jellyseerr, it disappears into a black b
                                   │
                                   ▼
                               [Jellyfin]
-                          → "📥 Coming Soon" channel
+                          → "Demnächst" channel
                             in user's library list
 ```
 
@@ -87,7 +87,7 @@ Plugins → **Seerr Loading Screen** → set:
 - **Refresh interval**: 30s default
 - **Show all users**: on (single-user setup) or off (filter by Jellyseerr-mapped current user)
 
-Save. The "📥 Coming Soon" channel appears in your library list within ~30s. Items show with progress posters; click one to see overview + status. Items disappear when the download completes (default 5min READY-state retention).
+Save. The "Demnächst" channel appears in your library list within ~30s. Items show with progress posters; click one to see overview + status. Items disappear when the download completes (default 5min READY-state retention).
 
 ## Configuration
 

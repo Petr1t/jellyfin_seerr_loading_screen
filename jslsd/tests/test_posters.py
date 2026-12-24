@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import os
 import time
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import httpx
@@ -12,13 +13,16 @@ import pytest
 import respx
 from PIL import Image
 
-from jslsd.posters import (
-    MAX_POSTER_AGE_SECONDS,
-    PosterGenerator,
-    _human_eta,
-    _safe_id,
-    _status_badge,
-)
+from jslsd.models import PendingItem
+from jslsd.posters import MAX_POSTER_AGE_SECONDS, PosterGenerator, safe_filename_id
+from jslsd.texts import STATUS, details, headline, human_eta
+
+
+def item(item_id: str = "radarr-1", status: str = "downloading", **kw) -> PendingItem:  # noqa: ANN003
+    return PendingItem(**{
+        "id": item_id, "source": item_id.split("-")[0], "type": "movie", "title": "Testfilm",
+        "status": status, "poster_url": f"/api/poster/{item_id}.png", **kw,
+    })
 
 
 @pytest.fixture
@@ -43,47 +47,24 @@ async def test_generate_with_remote_art(
     )
 
     gen = PosterGenerator(cache_dir=cache_dir)
-    out_path = await gen.get_or_generate(
-        item_id="sonarr-12345",
-        progress_percent=42.0,
-        eta_seconds=900,
-        status="downloading",
-        art_url="http://art.example/p.jpg",
-        title="Severance — S02E09",
-    )
+    pending = item(progress_percent=42.0, eta_seconds=900)
+    out_path = await gen.get_or_generate(pending, "http://art.example/p.jpg")
 
-    assert out_path.exists()
     assert out_path.stat().st_size > 0
     assert "p040" in out_path.name  # progress bucket: 42 → 40
     assert "downloading" in out_path.name
 
     # Re-call should hit cache (no new HTTP request)
-    out_path2 = await gen.get_or_generate(
-        item_id="sonarr-12345",
-        progress_percent=42.0,
-        eta_seconds=900,
-        status="downloading",
-        art_url="http://art.example/p.jpg",
-        title="Severance — S02E09",
-    )
-    assert out_path == out_path2
-
+    assert await gen.get_or_generate(pending, "http://art.example/p.jpg") == out_path
     await gen.aclose()
 
 
-async def test_generate_placeholder_fallback(cache_dir: Path) -> None:
+@pytest.mark.parametrize("status", list(STATUS))
+async def test_every_status_renders_without_art(cache_dir: Path, status: str) -> None:
     gen = PosterGenerator(cache_dir=cache_dir)
-    out_path = await gen.get_or_generate(
-        item_id="radarr-9999",
-        progress_percent=0.0,
-        eta_seconds=None,
-        status="queued",
-        art_url=None,
-        title="Unknown Movie",
-    )
-    assert out_path.exists()
-    img = Image.open(out_path)
-    assert img.size == (600, 900)
+    pending = item(status=status, title="Ein sehr langer Titel " * 8, requested_by="Pet " * 30)
+    out_path = await gen.get_or_generate(pending, None)
+    assert Image.open(out_path).size == (600, 900)
     await gen.aclose()
 
 
@@ -111,70 +92,32 @@ async def test_generate_info_tile(cache_dir: Path) -> None:
 
 
 def test_safe_id_handles_special_chars() -> None:
-    safe = _safe_id("sonarr-12/3:45")
+    safe = safe_filename_id("sonarr-12/3:45")
     assert "/" not in safe
     assert ":" not in safe
 
 
-def test_status_badge_known_values() -> None:
-    assert _status_badge("downloading")[0] == "LIVE"
-    assert _status_badge("queued")[0] == "QUEUED"
-    assert _status_badge("completed")[0] == "READY"
-    assert _status_badge("failed")[0] == "FAILED"
-    assert _status_badge("paused")[0] == "PAUSED"
-    # Unknown falls back
-    assert _status_badge("zzz-unknown")[0] == "PENDING"
-
-
 def test_human_eta_formats() -> None:
-    assert _human_eta(0) == "0s"
-    assert _human_eta(45) == "45s"
-    assert _human_eta(60) == "1m"
-    assert _human_eta(3599) == "59m"
-    assert _human_eta(3600) == "1h 0m"
-    assert _human_eta(7330) == "2h 2m"
+    assert human_eta(20) == "gleich fertig"
+    assert human_eta(840) == "noch 14 Min."
+    assert human_eta(7330) == "noch 2 Std."
+    assert human_eta(3 * 86400) == "noch 3 Tage"
 
 
-async def test_generate_not_found_poster(cache_dir: Path) -> None:
-    gen = PosterGenerator(cache_dir=cache_dir)
-    out_path = await gen.get_or_generate(
-        item_id="seerr-req-42",
-        progress_percent=0.0,
-        eta_seconds=None,
-        status="not_found",
-        art_url=None,
-        title="Testfilm",
-        subtitle="Angefragt vor 9 Tagen  ·  von Pet",
-        age_days=9,
-    )
-    assert out_path.exists()
-    assert out_path.stat().st_size > 0
-    assert "not_found" in out_path.name
-    # Age is part of the key so the "vor N Tagen" subtitle can't go stale.
-    assert "__d9" in out_path.name
-    await gen.aclose()
+def test_wording_per_state() -> None:
+    season = item("sonarr-1-S02", progress_percent=62, season=2, episodes=list(range(1, 14)),
+                  size_total_bytes=18 * 1024**3, requested_by="Pia")
+    assert headline(season) == "62 %"
+    assert details(season) == ["Staffel 2 · E01–E13", "18,0 GB · für Pia"]
 
+    asked = datetime(2026, 9, 15, 12, tzinfo=UTC)
+    missing = item("seerr-req-1", "not_found", requested_by="Chris", requested_at=asked)
+    assert headline(missing) == "Bisher nicht gefunden"
+    assert details(missing) == ["Wir suchen weiter", "Für Chris seit 15.09."]
 
-async def test_generate_searching_poster(cache_dir: Path) -> None:
-    gen = PosterGenerator(cache_dir=cache_dir)
-    out_path = await gen.get_or_generate(
-        item_id="seerr-req-43",
-        progress_percent=0.0,
-        eta_seconds=None,
-        status="searching",
-        art_url=None,
-        title="Testserie — Staffel 3",
-        subtitle="Angefragt vor 1 Tag  ·  von Pet",
-        age_days=1,
-    )
-    assert out_path.exists()
-    assert "searching" in out_path.name
-    await gen.aclose()
-
-
-def test_status_badge_missing_request_values() -> None:
-    assert _status_badge("searching")[0] == "SUCHT…"
-    assert _status_badge("not_found")[0] == "NICHT GEFUNDEN"
+    dated = item("seerr-req-2", "upcoming", available_from=date(2026, 12, 29))
+    assert headline(dated) == "Ab 29.12.2026"
+    assert headline(item("seerr-req-3", "upcoming")) == "Noch nicht erschienen"
 
 
 def test_prune_removes_only_old_posters(cache_dir: Path) -> None:

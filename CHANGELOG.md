@@ -7,19 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-12-24
+
 ### Daemon
 
 #### Added
+- `upcoming` status with `available_from`: requested titles that are not out yet show their release date instead of ending up as `not_found`. Dates come from Seerr (TMDB); a film without a home release date counts as unreleased for 120 days after its cinema start.
+- Requests whose files are already on disk according to Sonarr/Radarr are no longer listed, even if Seerr still says "processing".
+- `GET /api/note/{kind}.png`, shown by the plugin in place of an empty channel.
 - Seerr requests without a queue entry now surface as synthetic items: `searching` while inside the grace window (`searching_grace_days`, default 3), `not_found` afterwards (dropped after `not_found_retention_days`, default 30). Detection logic mirrors approved-but-unavailable filtering (series with `PARTIALLY_AVAILABLE` excluded); queue items win via tmdb/tvdb dedupe. Kill switch `show_missing_requests`.
 - Posters for `not_found`: grayscale + darkened, "Leider nicht gefunden" with request age and requester; `searching` shows "Suche läuft…" instead of a progress bar.
 
 #### Changed
+- Poster redesign: one status block in plain German at the bottom, slim progress bar, bundled Plus Jakarta Sans (OFL). The title is only drawn when there is no artwork, since Jellyfin prints it below the card.
 - Sonarr queue fetch asks for `includeSeries`, replacing one `GET /series/{id}` per queue record and poll.
 
 #### Fixed
 - Poster cache grew without bound; posters older than 7 days are now pruned once a day.
 
 ### Plugin
+
+#### Fixed
+- Cards were square and cropped the status block on nearly every visit: Jellyfin only knows a poster's size after downloading it, and every progress step is a new item. Posters are now stored as soon as the queue changes.
+
+#### Changed
+- Default channel names are "Demnächst" and "Nicht gefunden"; both have artwork. Detail tiles in German, without the download client.
 
 #### Added
 - Second channel (default **🔍 Leider nicht gefunden**, configurable via `NotFoundLibraryName`) showing only `not_found` items; **📥 Coming Soon** filters them out and keeps `searching`.

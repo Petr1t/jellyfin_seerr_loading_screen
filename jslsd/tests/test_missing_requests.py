@@ -9,9 +9,9 @@ import httpx
 import pytest
 import respx
 
-from jslsd.config import Config, JellyseerrConfig
+from jslsd.config import ArrConfig, Config, JellyseerrConfig
 from jslsd.models import PendingItem
-from jslsd.poller import Poller
+from jslsd.poller import Poller, _release_state
 
 SEERR_URL = "http://seerr.local:5055"
 
@@ -182,3 +182,62 @@ async def test_failed_title_lookup_is_retried(config: Config) -> None:
     poller = Poller(config)
     assert (await build(poller))[0][0].title == "tmdb 1918 — Staffel 1"
     assert (await build(poller))[0][0].title == "The Twilight Zone — Staffel 1"
+
+
+def day(offset: int) -> str:
+    return (datetime.now(UTC) + timedelta(days=offset)).date().isoformat()
+
+
+def movie(cinema: int, digital: int | None = None) -> dict:
+    dates = [{"type": 3, "release_date": day(cinema)}]
+    if digital is not None:
+        dates.append({"type": 4, "release_date": f"{day(digital)}T00:00:00.000Z"})
+    return {"releaseDate": day(cinema), "releases": {"results": [{"release_dates": dates}]}}
+
+
+@pytest.mark.parametrize(
+    ("kind", "raw", "expected"),
+    [
+        ("movie", movie(-60, 5), (True, 5)),  # digital date known
+        ("movie", movie(-10), (True, None)),  # still in cinemas
+        ("movie", movie(-300), (False, None)),  # old film without any home release entry
+        ("movie", movie(-60, -1), (False, None)),
+        ("movie", {}, (False, None)),
+        ("tv", {"firstAirDate": day(3)}, (True, 3)),
+        ("tv", {"firstAirDate": day(-900), "seasons": [
+            {"seasonNumber": 1, "airDate": day(-900)}, {"seasonNumber": 3, "airDate": day(20)},
+        ]}, (True, 20)),  # only season 3 was requested
+        ("tv", {"firstAirDate": day(-900)}, (False, None)),
+    ],
+)
+def test_release_state(kind: str, raw: dict, expected: tuple) -> None:
+    today = datetime.now(UTC).date()
+    unreleased, offset = expected
+    when = today + timedelta(days=offset) if offset else None
+    assert _release_state(kind, raw, [3], today) == (unreleased, when)
+
+
+@respx.mock
+async def test_unreleased_stays_upcoming_beyond_retention(config: Config) -> None:
+    respx.get(f"{SEERR_URL}/api/v1/movie/111").mock(
+        return_value=httpx.Response(200, json={"title": "Dune", **movie(-60, 5)})
+    )
+    mock_seerr([request_payload(3, days=400)])
+    [(item, _)] = await build(Poller(config))
+    assert item.status == "upcoming"
+    assert item.available_from is not None
+
+
+@respx.mock
+@pytest.mark.parametrize(("on_disk", "expected"), [(51, []), (50, ["seerr-req-262"])])
+async def test_complete_season_is_not_missing(
+    config: Config, on_disk: int, expected: list[str]
+) -> None:
+    """Seerr still says PROCESSING although Sonarr has every episode."""
+    config.sonarr = ArrConfig(url="http://sonarr.local", api_key="dummy-test-value")
+    mock_seerr([request_payload(262, kind="tv", tvdb_id=71459, seasons=[1])])
+    respx.get("http://sonarr.local/api/v3/series").mock(return_value=httpx.Response(200, json=[
+        {"seasons": [{"seasonNumber": 1,
+                      "statistics": {"episodeCount": 51, "episodeFileCount": on_disk}}]}
+    ]))
+    assert [i.id for i, _ in await build(Poller(config))] == expected

@@ -14,6 +14,8 @@ log = logging.getLogger(__name__)
 
 _NEGATIVE_TTL_SECONDS = 1800  # 30 min — don't re-query missing requesters every cycle
 
+_DETAILS_TTL_SECONDS = 12 * 3600
+
 
 class JellyseerrClient:
     def __init__(self, config: JellyseerrConfig, client: httpx.AsyncClient) -> None:
@@ -22,7 +24,7 @@ class JellyseerrClient:
         self._client = client
         self._cache: dict[tuple[int, str], dict[str, Any]] = {}
         self._negative_cache: dict[tuple[int, str], float] = {}
-        self._details_cache: dict[tuple[int, str], dict[str, Any]] = {}
+        self._details_cache: dict[tuple[int, str], tuple[float, dict[str, Any]]] = {}
 
     async def health(self) -> bool:
         try:
@@ -71,21 +73,22 @@ class JellyseerrClient:
         return r.json().get("results", [])
 
     async def media_details(self, tmdb_id: int, media_type: str) -> dict[str, Any]:
-        """Title + poster URL for a tmdb id. Requests carry neither.
+        """Title, poster URL and release dates for a tmdb id. Requests carry none.
 
-        Cached per (tmdb_id, media_type) — details are static enough that one
-        lookup per daemon lifetime is plenty.
+        Cached for half a day: release dates move, everything else is static.
         """
         key = (tmdb_id, media_type)
-        if key in self._details_cache:
-            return self._details_cache[key]
+        cached = self._details_cache.get(key)
+        if cached and cached[0] > time.monotonic():
+            return cached[1]
 
         kind = "movie" if media_type == "movie" else "tv"
-        details: dict[str, Any] = {"title": None, "art_url": None}
+        details: dict[str, Any] = {"title": None, "art_url": None, "raw": {}}
         try:
-            r = await self._get(f"/api/v1/{kind}/{tmdb_id}")
+            r = await self._get(f"/api/v1/{kind}/{tmdb_id}", params={"language": "de"})
             r.raise_for_status()
             data = r.json()
+            details["raw"] = data
             details["title"] = data.get("title") or data.get("name")
             if poster := data.get("posterPath"):
                 details["art_url"] = (
@@ -95,7 +98,7 @@ class JellyseerrClient:
             log.warning("Jellyseerr details lookup failed for tmdb=%s: %s", tmdb_id, e)
             return details  # not cached: retry on the next poll
 
-        self._details_cache[key] = details
+        self._details_cache[key] = (time.monotonic() + _DETAILS_TTL_SECONDS, details)
         return details
 
     async def _get(self, path: str, **kwargs: Any) -> httpx.Response:
