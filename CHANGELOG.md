@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Daemon
+
+#### Fixed
+- A film that only had its (festival) premiere was listed as `not_found` after 120 days; it now stays `upcoming` for a year.
+
 ## [0.4.0] — 2026-12-24
 
 ### Daemon

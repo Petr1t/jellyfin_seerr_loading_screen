@@ -195,6 +195,11 @@ def movie(cinema: int, digital: int | None = None) -> dict:
     return {"releaseDate": day(cinema), "releases": {"results": [{"release_dates": dates}]}}
 
 
+def premiere(offset: int) -> dict:
+    dates = [{"type": 1, "release_date": day(offset)}]
+    return {"releaseDate": day(offset), "releases": {"results": [{"release_dates": dates}]}}
+
+
 @pytest.mark.parametrize(
     ("kind", "raw", "expected"),
     [
@@ -202,6 +207,8 @@ def movie(cinema: int, digital: int | None = None) -> dict:
         ("movie", movie(-10), (True, None)),  # still in cinemas
         ("movie", movie(-300), (False, None)),  # old film without any home release entry
         ("movie", movie(-60, -1), (False, None)),
+        ("movie", premiere(-290), (True, None)),  # shown at a festival, no cinema start yet
+        ("movie", premiere(-800), (False, None)),
         ("movie", {}, (False, None)),
         ("tv", {"firstAirDate": day(3)}, (True, 3)),
         ("tv", {"firstAirDate": day(-900), "seasons": [

@@ -494,7 +494,10 @@ def _parse_created_at(raw: str | None) -> datetime | None:
 
 # Without a home release date, assume a film is still in cinemas for this long.
 _CINEMA_WINDOW = timedelta(days=120)
-_RELEASE_DIGITAL = 4  # TMDB release types: 1-3 cinema, 4 digital, 5 physical, 6 TV
+# A film that only had its (festival) premiere gets longer to reach cinemas at all.
+_PREMIERE_WINDOW = timedelta(days=365)
+_RELEASE_PREMIERE = 1  # TMDB release types: 1 premiere, 2-3 cinema, 4 digital, 5 physical, 6 TV
+_RELEASE_DIGITAL = 4
 
 
 def _release_state(
@@ -511,16 +514,22 @@ def _release_state(
         start = min((d for d in dates if d), default=None)
         return (True, start) if start and start > today else (False, None)
 
-    home = [
-        day
+    releases = [
+        rel
         for country in (raw.get("releases") or {}).get("results", [])
         for rel in country.get("release_dates", [])
+    ]
+    home = [
+        day
+        for rel in releases
         if (rel.get("type") or 0) >= _RELEASE_DIGITAL and (day := _parse_day(rel["release_date"]))
     ]
     if home:
         return (True, min(home)) if min(home) > today else (False, None)
     cinema = _parse_day(raw.get("releaseDate"))
-    return bool(cinema and cinema + _CINEMA_WINDOW > today), None
+    only_premiere = releases and all(rel.get("type") == _RELEASE_PREMIERE for rel in releases)
+    window = _PREMIERE_WINDOW if only_premiere else _CINEMA_WINDOW
+    return bool(cinema and cinema + window > today), None
 
 
 def _parse_day(raw: str | None) -> date | None:
